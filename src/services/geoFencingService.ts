@@ -455,7 +455,15 @@ export class GeoFencingService {
     try {
       const collections = await getCollections();
 
-      const result = await collections.geoFences.deleteOne({ _id: geoFenceId });
+      // Try to convert to ObjectId, fallback to string if it fails
+      let query;
+      try {
+        query = { _id: new ObjectId(geoFenceId) };
+      } catch (error) {
+        query = { _id: geoFenceId };
+      }
+
+      const result = await collections.geoFences.deleteOne(query);
 
       if (result.deletedCount === 0) {
         return { success: false, message: 'Geo-fence not found' };

@@ -4,6 +4,8 @@ const { RegistrationService } = require("../services/registrationService");
 const { AlertService } = require("../services/alertService");
 const { LocationService } = require("../services/locationService");
 const { getDb } = require("../config/mongodb");
+const { getCollections } = require("../config/database");
+const { ObjectId } = require("mongodb");
 
 const router = Router();
 
@@ -24,6 +26,63 @@ const initializeServices = async () => {
 
 // Call initialization
 initializeServices().catch(console.error);
+
+// POST /api/tourists/register -> Register a new tourist
+router.post("/register", async (req: Request, res: Response) => {
+  try {
+    const { kyc, itinerary, emergencyContacts, tripDurationDays } = req.body;
+
+    if (!kyc || !itinerary || !emergencyContacts || !tripDurationDays) {
+      return res.status(400).json({
+        message: "Missing required fields"
+      });
+    }
+
+    const collections = await getCollections();
+
+    // Generate digital ID (simple format for now)
+    const digitalId = `TID-${Date.now()}${Math.random().toString(36).substr(2, 6)}`;
+
+    // Create tourist data
+    const touristData = {
+      digitalId,
+      kyc: {
+        name: kyc.name,
+        nationality: kyc.nationality,
+        passportNumber: kyc.passportNumber,
+        phoneNumber: kyc.phoneNumber,
+        emergencyContact: emergencyContacts
+      },
+      itinerary: {
+        startDate: itinerary.startDate,
+        endDate: itinerary.endDate,
+        destinations: itinerary.destinations || [],
+        accommodations: itinerary.accommodations || [],
+        activities: itinerary.activities || []
+      },
+      safetyStatus: "safe",
+      isActive: true,
+      registeredAt: new Date().toISOString(),
+      lastLocationUpdate: new Date().toISOString(),
+      validUntil: new Date(Date.now() + (tripDurationDays * 24 * 60 * 60 * 1000)).toISOString()
+    };
+
+    const result = await collections.tourists.insertOne(touristData);
+
+    console.log(`[API] Registered tourist with ID: ${digitalId}`);
+
+    return res.status(201).json({
+      message: "Tourist registered successfully",
+      digitalId: digitalId,
+      dbId: result.insertedId
+    });
+  } catch (error) {
+    console.error("Registration failed:", error);
+    return res.status(500).json({
+      message: "Internal server error"
+    });
+  }
+});
 
 // GET /api/tourists -> Get all tourists for the dashboard
 router.get("/", async (req: Request, res: Response) => {
@@ -303,6 +362,77 @@ router.get("/alerts/active", async (req: Request, res: Response) => {
     console.error('[Routes] Failed to get active alerts:', error);
     return res.status(500).json({ 
       message: error instanceof Error ? error.message : 'Failed to retrieve active alerts' 
+    });
+  }
+});
+
+// GET /api/tourists/:id/profile - Get tourist profile
+router.get('/:id/profile', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const collections = await getCollections();
+
+    const tourist = await collections.tourists.findOne({ digitalId: id });
+
+    if (!tourist) {
+      return res.status(404).json({
+        success: false,
+        message: 'Tourist not found'
+      });
+    }
+
+    res.json({
+      success: true,
+      tourist: {
+        digitalId: tourist.digitalId,
+        kyc: tourist.kyc || {},
+        itinerary: tourist.itinerary || {},
+        safetyStatus: tourist.safetyStatus || 'safe',
+        lastLocationUpdate: tourist.lastLocationUpdate || new Date().toISOString()
+      }
+    });
+  } catch (error) {
+    console.error('Error fetching tourist profile:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to fetch profile'
+    });
+  }
+});
+
+// PUT /api/tourists/:id/itinerary - Update tourist itinerary
+router.put('/:id/itinerary', async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { itinerary } = req.body;
+    const collections = await getCollections();
+
+    const result = await collections.tourists.updateOne(
+      { digitalId: id },
+      {
+        $set: {
+          itinerary: itinerary,
+          lastLocationUpdate: new Date().toISOString()
+        }
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'Tourist not found'
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'Itinerary updated successfully'
+    });
+  } catch (error) {
+    console.error('Error updating itinerary:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to update itinerary'
     });
   }
 });

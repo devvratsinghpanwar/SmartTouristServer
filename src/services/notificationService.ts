@@ -1,6 +1,6 @@
 import { getCollections } from '../config/database';
 import { Notification } from '../models/User';
-import { geolib } from 'geolib';
+import * as geolib from 'geolib';
 
 export class NotificationService {
   // Create and send notification
@@ -10,7 +10,10 @@ export class NotificationService {
     type: Notification['type'];
     targetLocation: {
       city: string;
-      coordinates: [number, number];
+      coordinates: {
+        latitude: number;
+        longitude: number;
+      };
       radius: number;
     };
     createdBy: string;
@@ -21,7 +24,7 @@ export class NotificationService {
       const collections = await getCollections();
 
       // Create notification
-      const newNotification: Notification = {
+      const newNotification: any = {
         ...notificationData,
         createdAt: new Date(),
         isActive: true,
@@ -32,8 +35,12 @@ export class NotificationService {
       newNotification._id = result.insertedId.toString();
 
       // Find tourists within the target area
+      const coordinates = [
+        notificationData.targetLocation.coordinates.longitude,
+        notificationData.targetLocation.coordinates.latitude
+      ];
       const recipients = await this.findTouristsInArea(
-        notificationData.targetLocation.coordinates,
+        coordinates,
         notificationData.targetLocation.radius
       );
 
@@ -69,7 +76,7 @@ export class NotificationService {
 
   // Find tourists within a specific area
   private async findTouristsInArea(
-    centerCoordinates: [number, number],
+    centerCoordinates: number[],
     radiusKm: number
   ): Promise<any[]> {
     try {
@@ -77,33 +84,97 @@ export class NotificationService {
 
       // Get all active tourists with recent location data
       const tourists = await collections.tourists.find({
-        safetyStatus: { $ne: 'Inactive' },
-        lastLocationUpdate: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } // Within last 24 hours
+        $and: [
+          { isActive: { $ne: false } }, // Include active tourists
+          {
+            $or: [
+              { lastLocationUpdate: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } },
+              { currentLocation: { $exists: true } }, // Within last 24 hours
+              { lastLocation: { $exists: true } } // Or has location data
+            ]
+          }
+        ]
       }).toArray();
+
+      console.log(`Found ${tourists.length} tourists for notification`);
+      console.log('Target coordinates:', centerCoordinates, 'Radius:', radiusKm);
 
       const touristsInArea = [];
 
       for (const tourist of tourists) {
-        // Get latest location for this tourist
-        const latestLocation = await collections.locationHistory.findOne(
-          { touristId: tourist.digitalId },
-          { sort: { timestamp: -1 } }
-        );
+        const touristAny = tourist as any;
+        console.log(`Processing tourist ${touristAny.digitalId}:`, {
+          hasCurrentLocation: !!touristAny.currentLocation,
+          currentLocation: touristAny.currentLocation,
+          hasLastLocation: !!touristAny.lastLocation,
+          lastLocation: touristAny.lastLocation,
+          isActive: touristAny.isActive,
+          lastLocationUpdate: touristAny.lastLocationUpdate
+        });
 
-        if (latestLocation) {
-          const distance = geolib.getDistance(
-            { latitude: centerCoordinates[1], longitude: centerCoordinates[0] },
-            { latitude: latestLocation.location.latitude, longitude: latestLocation.location.longitude }
+        let touristLocation = null;
+
+        // First check if tourist has currentLocation in their document
+        if (touristAny.currentLocation && touristAny.currentLocation.latitude && touristAny.currentLocation.longitude) {
+          touristLocation = {
+            latitude: touristAny.currentLocation.latitude,
+            longitude: touristAny.currentLocation.longitude
+          };
+          console.log(`Found location in tourist document: ${touristLocation.latitude}, ${touristLocation.longitude}`);
+        } else if (touristAny.lastLocation && touristAny.lastLocation.lat && touristAny.lastLocation.lng) {
+          // Fallback to lastLocation field if it exists
+          touristLocation = {
+            latitude: touristAny.lastLocation.lat,
+            longitude: touristAny.lastLocation.lng
+          };
+          console.log(`Found location in lastLocation field: ${touristLocation.latitude}, ${touristLocation.longitude}`);
+        } else {
+          console.log(`No location in tourist document, checking locationHistory...`);
+          // Fallback to locationHistory collection
+          const latestLocation = await collections.locationHistory.findOne(
+            { touristId: touristAny.digitalId },
+            { sort: { timestamp: -1 } }
           );
+
+          if (latestLocation) {
+            touristLocation = {
+              latitude: latestLocation.location.latitude,
+              longitude: latestLocation.location.longitude
+            };
+            console.log(`Found location in locationHistory: ${touristLocation.latitude}, ${touristLocation.longitude}`);
+          } else {
+            console.log(`No location found in locationHistory for ${touristAny.digitalId}`);
+          }
+        }
+
+        if (touristLocation) {
+          const centerPoint = { latitude: centerCoordinates[1], longitude: centerCoordinates[0] };
+          const touristPoint = { latitude: touristLocation.latitude, longitude: touristLocation.longitude };
+
+          console.log(`Calculating distance between:`, {
+            center: centerPoint,
+            tourist: touristPoint
+          });
+
+          const distance = geolib.getDistance(centerPoint, touristPoint);
 
           // Convert distance from meters to kilometers
           const distanceKm = distance / 1000;
 
+          console.log(`Tourist ${touristAny.digitalId} at ${touristLocation.latitude}, ${touristLocation.longitude} - Distance: ${distanceKm}km`);
+
           if (distanceKm <= radiusKm) {
             touristsInArea.push(tourist);
+            console.log(`Tourist ${touristAny.digitalId} is within range`);
+          } else {
+            console.log(`Tourist ${touristAny.digitalId} is outside range (${distanceKm}km > ${radiusKm}km)`);
           }
+        } else {
+          console.log(`No location data found for tourist ${touristAny.digitalId}`);
         }
       }
+
+      console.log(`Found ${touristsInArea.length} tourists in target area`);
 
       return touristsInArea;
     } catch (error) {
@@ -117,14 +188,37 @@ export class NotificationService {
     try {
       const collections = await getCollections();
 
-      return await collections.notifications.find({
+      console.log(`[Notification] Fetching notifications for tourist: ${touristId}`);
+
+      // First, let's check all notifications for this tourist (without filters)
+      const allNotifications = await collections.notifications.find({
+        'recipients.touristId': touristId
+      }).sort({ createdAt: -1 }).toArray();
+
+      console.log(`[Notification] All notifications for ${touristId}: ${allNotifications.length}`);
+      allNotifications.forEach(n => {
+        console.log(`  - ${n.title} (${n._id}) - Active: ${n.isActive}, Expires: ${n.expiresAt}`);
+      });
+
+      const query = {
         'recipients.touristId': touristId,
         isActive: true,
         $or: [
           { expiresAt: { $exists: false } },
           { expiresAt: { $gt: new Date() } }
         ]
-      }).sort({ createdAt: -1 }).toArray();
+      };
+
+      console.log(`[Notification] Query:`, JSON.stringify(query, null, 2));
+
+      const notifications = await collections.notifications.find(query).sort({ createdAt: -1 }).toArray();
+
+      console.log(`[Notification] Found ${notifications.length} notifications for ${touristId}`);
+      notifications.forEach(n => {
+        console.log(`  - ${n.title} (${n._id}) - Recipients: ${n.recipients?.length || 0}`);
+      });
+
+      return notifications;
     } catch (error) {
       console.error('Error fetching tourist notifications:', error);
       return [];

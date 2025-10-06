@@ -23,11 +23,47 @@ export class LocationService {
     }
   ) {
     try {
-      // Verify tourist exists
-      const tourist = await this.models.tourists.findOne({ digitalId: touristId });
+      // Verify tourist exists - check both digitalId and _id
+      let tourist = await this.models.tourists.findOne({ digitalId: touristId });
       if (!tourist) {
-        throw new Error('Tourist not found');
+        // Try finding by _id as fallback
+        try {
+          const { ObjectId } = require('mongodb');
+          tourist = await this.models.tourists.findOne({ _id: new ObjectId(touristId) });
+        } catch (e) {
+          // Not a valid ObjectId, continue with original error
+        }
       }
+
+      if (!tourist) {
+        console.error(`[Location] Tourist not found with ID: ${touristId}`);
+
+        // Check if there are similar IDs (for debugging typos)
+        const allTourists = await this.models.tourists.find({}).toArray();
+        const similarIds = allTourists
+          .map((t: any) => t.digitalId)
+          .filter((id: string) => {
+            // Check for similar IDs (same length, mostly same characters)
+            if (id.length === touristId.length) {
+              let differences = 0;
+              for (let i = 0; i < id.length; i++) {
+                if (id[i] !== touristId[i]) differences++;
+              }
+              return differences <= 2; // Allow up to 2 character differences
+            }
+            return false;
+          });
+
+        if (similarIds.length > 0) {
+          console.log(`[Location] Similar IDs found (possible typos):`, similarIds);
+          throw new Error(`Tourist not found. Did you mean one of these IDs? ${similarIds.join(', ')}`);
+        } else {
+          console.log(`[Location] Available tourists:`, allTourists.map((t: any) => ({ digitalId: t.digitalId, _id: t._id })));
+          throw new Error('Tourist not found');
+        }
+      }
+
+      console.log(`[Location] Found tourist: ${tourist.digitalId} (${tourist._id})`);
 
       // Validate location data
       if (
@@ -63,7 +99,7 @@ export class LocationService {
 
       // Update tourist's current location
       await this.models.tourists.updateOne(
-        { digitalId: touristId },
+        { _id: tourist._id },
         {
           $set: {
             currentLocation: {
